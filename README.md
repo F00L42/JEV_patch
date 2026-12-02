@@ -2,25 +2,25 @@
 
 你提供训练权重和几道题。Transformers 把同一份模型拆到四张 910B4 卡上，每道题用三种 Attention 规则各跑一次。最后得到一个 JSONL，里面有模型选了什么、每个选项的概率，以及模型比随机猜测有多确定。
 
-## 1. 在宿主机开一个四卡实验容器
+## 1. 在宿主机为本轮验证建一个容器
 
 从仓库根目录执行。把下面两个路径改成黄区的实际路径。权重目录需要能用 Hugging Face 的 `from_pretrained` 加载。若手头只有 LoRA adapter，先用训练项目的流程导出合并权重。Tokenizer 用训练时的版本，和权重放在同一个目录时，两个变量可以填相同路径。
 
-示例使用物理卡 **4–7**。先用 `npu-smi info` 确认这四张卡已分配给本次实验并有足够 HBM。每个 910B4 卡只有 32 GiB，27B BF16 模型需要用 `TP=4` 分片。这个容器配置曾在蓝区跑通原生权重，黄区的设备分配和训练权重需实际核验。
+同一轮调试可以复用容器。换 checkpoint、调整依赖或开始一轮需要留档的正式验证时，新建一个容器和结果目录。910B4 单卡有 32 GiB，本指南用 `TP=4` 加载 27B BF16 权重。
 
 ```bash
 MODEL=/path/to/exported-checkpoint
 TOKENIZER=/path/to/training-tokenizer
 IMAGE=quay.io/ascend/vllm-ascend:v0.30.0-openeuler
-NAME=mammoth-decisions-tp4
-OUT="$PWD/decisions-output"
+NAME="mammoth-decisions-$(date +%Y%m%d-%H%M%S)"
+OUT="$PWD/decisions-output/$NAME"
 
 mkdir -p "$OUT"
 npu-smi info
 docker image inspect "$IMAGE" >/dev/null
 ```
 
-然后创建容器。Docker 显式映射八卡，Ascend 只向本次进程暴露卡 4–7，它们在容器内编号为 `0–3`。权重、Tokenizer 和代码以只读方式挂载，结果写到宿主机的 `decisions-output/`。
+Docker 显式映射八卡，创建时暂不选卡。这样同一个容器可以在两次验证之间切换卡组。权重、Tokenizer 和代码以只读方式挂载，结果写到宿主机的 `$OUT`。
 
 ```bash
 docker run -dit --name "$NAME" --privileged --shm-size 8g \
@@ -29,7 +29,6 @@ docker run -dit --name "$NAME" --privileged --shm-size 8g \
   --device /dev/davinci4 --device /dev/davinci5 \
   --device /dev/davinci6 --device /dev/davinci7 \
   --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
-  -e ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
   -e HCCL_DETERMINISTIC=true -e OMP_NUM_THREADS=2 \
   -e HF_HUB_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -38,11 +37,19 @@ docker run -dit --name "$NAME" --privileged --shm-size 8g \
   -v "$PWD:/work:ro" -v "$MODEL:/weights:ro" \
   -v "$TOKENIZER:/tokenizer:ro" -v "$OUT:/results" \
   -w /work --entrypoint /bin/bash "$IMAGE"
-
-docker exec -it "$NAME" /bin/bash
 ```
 
-## 2. 在容器里检查依赖并跑 5 道题
+## 2. 为这次启动选卡，再跑 5 道题
+
+每次从宿主机进入容器运行验证时，用 `docker exec -e` 给这次 shell 和它启动的进程选卡。下面以物理卡 **4–7** 为例，先确认这些卡已分配给本次验证且有足够 HBM。进入容器后，四个进程使用逻辑卡 `0–3`。
+
+```bash
+npu-smi info
+CARDS=4,5,6,7
+docker exec -it -e ASCEND_RT_VISIBLE_DEVICES="$CARDS" "$NAME" /bin/bash
+```
+
+同一轮需要换卡时，等上一条 `torchrun` 结束，退出当前 shell。在宿主机把 `CARDS` 改为新分配的四张卡，再用同一条 `docker exec` 命令进入原容器。复跑时可换一个输出文件名以保留前一次结果。
 
 需要 Python、PyTorch、torch-npu、CANN、**Transformers 5.14.1** 和 Accelerate。先检查版本和可见卡数。
 
@@ -51,7 +58,7 @@ python -c 'import torch, torch_npu, transformers; print("torch", torch.__version
 python -c 'import accelerate; print(accelerate.__version__)'
 ```
 
-蓝区实测镜像缺少 Accelerate。如果第二条报缺包，用黄区允许的软件源安装，或者把批准使用的 wheel 放到宿主机 `decisions-output/` 后离线安装。在同一个 shell 里设置 `PYTHONPATH`，后面的四个进程才都能找到它。
+蓝区实测镜像缺少 Accelerate。如果第二条报缺包，用黄区允许的软件源安装，或者把批准使用的 wheel 放到宿主机的 `$OUT` 后离线安装。换卡进入新 shell 后，已安装的依赖可以复用，每次只需重新执行下面的 `export PYTHONPATH=...`。
 
 ```bash
 python -m pip install --no-deps --target /results/vendor accelerate==1.16.0
@@ -102,7 +109,7 @@ PY
 
 ## 4. 换成黄区独立验证集
 
-把 `heldout.jsonl` 放到宿主机 `decisions-output/`。照着 `test_cases.jsonl` 写，每行包含 `state`、`questions` 和 `expected`。先用训练样本核对题目措辞、模板、边界 Marker 和答案标签。脚本默认取最后一个 `Question:` 划分背景与问题。需要时传入 `--chat-template`、`--system`，或设置 `BLOCK_BIDI_MARKER` 和 `BLOCK_BIDI_MARKER_OCCURRENCE`。
+把 `heldout.jsonl` 放到宿主机的 `$OUT`。照着 `test_cases.jsonl` 写，每行包含 `state`、`questions` 和 `expected`。先用训练样本核对题目措辞、模板、边界 Marker 和答案标签。脚本默认取最后一个 `Question:` 划分背景与问题。需要时传入 `--chat-template`、`--system`，或设置 `BLOCK_BIDI_MARKER` 和 `BLOCK_BIDI_MARKER_OCCURRENCE`。
 
 在容器内用同一权重跑两种 Mask。
 
@@ -120,10 +127,14 @@ python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.
 - `--diagnose-leakage` 会在同一个 Prompt 后分别追加正确和错误候选，并保持读出位置固定。对比 `leakage_diagnostics` 里的概率变化。追加答案的结果不计入准确率。
 - 保存结果和日志，记录 checkpoint、Tokenizer、模板、Marker、输入集和环境版本。Debug 输出包含完整 Prompt，按黄区数据要求存放。Noul 和 Score 需先用训练数据核对格式，再用 `--allow-unverified-types` 试验。
 
-验证结束后退出容器 shell，在宿主机运行 `docker stop "$NAME"`。结果仍保存在宿主机的 `decisions-output/`。
+本轮验证结束并确认结果写全后，退出容器 shell，在宿主机停止并删除容器。权重和结果都保存在宿主机，结果目录为 `$OUT`。
+
+```bash
+docker stop "$NAME" && docker rm "$NAME"
+```
 
 ## 蓝区实测结果（2026-12-02）
 
-用上述镜像、物理卡 4–7、原生 Qwen3.6-27B BF16 权重和 Accelerate 1.16.0 的离线 wheel，运行了本页的两个四卡命令。冒烟命令输出 15 行，三个模式各为 5/5，错误数均为 0。每题候选概率之和约为 1，Confidence 与公式一致，`off` 和 `causal` 的候选 Logits 一致。换输入文件的命令另外用一条手写题跑通两个模式。
+用上述镜像、物理卡 4–7、原生 Qwen3.6-27B BF16 权重和 Accelerate 1.16.0 的离线 wheel，运行了本页的两个四卡命令。当时在创建容器时选卡。冒烟命令输出 15 行，三个模式各为 5/5，错误数均为 0。每题候选概率之和约为 1，Confidence 与公式一致，`off` 和 `causal` 的候选 Logits 一致。换输入文件的命令另外用一条手写题跑通两个模式。
 
 黄区训练 checkpoint 的准确率、答案泄漏影响和训练模板一致性仍需用实际训练产物和独立验证集确认。
