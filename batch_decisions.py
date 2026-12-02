@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import string
 import sys
@@ -193,7 +194,7 @@ def requests(source):
             yield line_number, qid, request
 
 
-def load_model(args):
+def load_model(args, *, tensor_parallel=False):
     import transformers
 
     if transformers.__version__ != "5.14.1":
@@ -209,21 +210,59 @@ def load_model(args):
     if config.model_type not in architectures:
         raise ValueError(f"unsupported model type {config.model_type!r}")
     dtype = getattr(torch, args.dtype) if args.dtype != "auto" else config.get_text_config().dtype
+    placement = {"tp_plan": "auto"} if tensor_parallel else {"device_map": {"": str(device)}}
     model, loading = architectures[config.model_type].from_pretrained(
         args.model, config=config, local_files_only=True, dtype=dtype or "auto",
-        attn_implementation="eager", device_map={"": str(device)}, output_loading_info=True,
+        attn_implementation="eager", output_loading_info=True, **placement,
     )
     for field in ("missing_keys", "mismatched_keys", "error_msgs"):
         if loading.get(field):
             raise RuntimeError(f"checkpoint load has {field}: {list(loading[field])[:8]}")
     model.eval()
     validate_model(model)
+    if tensor_parallel and (model._tp_size != torch.distributed.get_world_size() or not model._tp_plan):
+        raise RuntimeError("the model did not load with the requested tensor-parallel plan")
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         args.tokenizer or args.model, local_files_only=True,
     )
     if not tokenizer.is_fast:
         raise ValueError("a fast tokenizer is required to map the marker to token offsets")
     return model, tokenizer
+
+
+def run_batch(args, rank):
+    summary = {mode: {"labeled": 0, "correct": 0, "errors": 0} for mode in args.mask_mode}
+    with args.input.open(encoding="utf-8") as source:
+        model, tokenizer = load_model(args, tensor_parallel=args.tp)
+        output_path = args.output if rank == 0 else Path(os.devnull)
+        with output_path.open("w", encoding="utf-8") as output:
+            for line, qid, request in requests(source):
+                for mode, counts in summary.items():
+                    row = dict(line=line, question_id=qid, mask_mode=mode, input_tokens=None,
+                               inference_ms=None, error=None)
+                    try:
+                        if qid is None:
+                            raise ValueError(request["error"])
+                        question = request["questions"][qid]
+                        if not isinstance(question, dict):
+                            raise ValueError("question must be an object")
+                        evaluate(model, tokenizer, request, question,
+                                 request.get("expected", {}).get(qid), mode, args, row)
+                    except (ValueError, KeyError, TypeError, RuntimeError, IndexError) as exc:
+                        if args.tp and isinstance(exc, RuntimeError):
+                            raise
+                        field = "diagnostic_error" if "leakage_diagnostics" in row else "error"
+                        row[field] = f"{type(exc).__name__}: {exc}"
+                        counts["errors"] += 1
+                    if row["error"] is None and "correct" in row:
+                        counts["labeled"] += 1
+                        counts["correct"] += int(row["correct"])
+                    print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=output, flush=True)
+    for counts in summary.values():
+        counts["accuracy"] = counts["correct"] / counts["labeled"] if counts["labeled"] else None
+    if rank == 0:
+        print(json.dumps(summary), file=sys.stderr)
+    return int(any(counts["errors"] for counts in summary.values()))
 
 
 def main():
@@ -240,38 +279,35 @@ def main():
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--diagnose-leakage", action="store_true")
     parser.add_argument("--allow-unverified-types", action="store_true")
+    parser.add_argument("--tp", action="store_true", help="use Transformers native TP with single-node torchrun on NPU")
+    parser.add_argument("--deterministic", action="store_true", help="enable deterministic PyTorch and HCCL algorithms")
     args = parser.parse_args()
     if args.input.resolve() == args.output.resolve() or (args.output.exists() and args.input.samefile(args.output)):
         parser.error("--input and --output must be different files")
     args.template_text = args.chat_template.read_text(encoding="utf-8") if args.chat_template else None
-    summary = {mode: {"labeled": 0, "correct": 0, "errors": 0} for mode in args.mask_mode}
-    with args.input.open(encoding="utf-8") as source:
-        model, tokenizer = load_model(args)
-        with args.output.open("w", encoding="utf-8") as output:
-            for line, qid, request in requests(source):
-                for mode, counts in summary.items():
-                    row = dict(line=line, question_id=qid, mask_mode=mode, input_tokens=None,
-                               inference_ms=None, error=None)
-                    try:
-                        if qid is None:
-                            raise ValueError(request["error"])
-                        question = request["questions"][qid]
-                        if not isinstance(question, dict):
-                            raise ValueError("question must be an object")
-                        evaluate(model, tokenizer, request, question,
-                                 request.get("expected", {}).get(qid), mode, args, row)
-                    except (ValueError, KeyError, TypeError, RuntimeError, IndexError) as exc:
-                        field = "diagnostic_error" if "leakage_diagnostics" in row else "error"
-                        row[field] = f"{type(exc).__name__}: {exc}"
-                        counts["errors"] += 1
-                    if row["error"] is None and "correct" in row:
-                        counts["labeled"] += 1
-                        counts["correct"] += int(row["correct"])
-                    print(json.dumps(row, ensure_ascii=False, allow_nan=False), file=output, flush=True)
-    for counts in summary.values():
-        counts["accuracy"] = counts["correct"] / counts["labeled"] if counts["labeled"] else None
-    print(json.dumps(summary), file=sys.stderr)
-    return int(any(counts["errors"] for counts in summary.values()))
+    world_size = int(os.getenv("WORLD_SIZE", "1"))
+    if args.tp and (world_size < 2 or int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != world_size
+                    or args.device != "npu"):
+        parser.error("--tp requires single-node torchrun with at least two ranks and --device npu")
+    if world_size > 1 and not args.tp:
+        parser.error("multiple torchrun ranks require --tp")
+    if args.deterministic:
+        os.environ["HCCL_DETERMINISTIC"] = "true"
+        torch.use_deterministic_algorithms(True)
+    if not args.tp:
+        return run_batch(args, rank=0)
+
+    import torch_npu  # Registers NPU and HCCL.
+
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    if torch.npu.device_count() != world_size:
+        parser.error("visible NPU count must match torchrun --nproc-per-node")
+    torch.distributed.init_process_group("hccl")
+    try:
+        return run_batch(args, rank)
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -1,61 +1,129 @@
-# 黄区验证指南 · Mammoth-1 like Qwen3.6-27B
+# 黄区快速验证训练后的 Qwen3.6-27B
 
-目标是用自己训练的 Mammoth-1 like Qwen3.6-27B 权重，确认 Decisions 推理能跑通，并用同一权重、同一输入对比 `causal` 和 `block_bidi`。提交结果时附上 checkpoint 标识、Tokenizer 和模板来源、Marker 配置、运行环境版本与输入集标识。
+你提供训练权重和几道题。Transformers 把同一份模型拆到四张 910B4 卡上，每道题用三种 Attention 规则各跑一次。最后得到一个 JSONL，里面有模型选了什么、每个选项的概率，以及模型比随机猜测有多确定。
 
-## 1. 准备权重和环境
+## 1. 在宿主机开一个四卡实验容器
 
-从 `model/Mammoth-1` 分支的仓库根目录运行。将下列路径换成黄区实际位置。模型目录应包含完整的 Hugging Face 格式权重和配置。若训练产物是 LoRA adapter，请先按训练项目的导出流程得到合并后的模型。Tokenizer 应与训练使用的版本一致。脚本要求 Transformers **5.14.1**、PyTorch 和 Accelerate。Ascend 上还需要对应的 torch-npu 和 CANN。脚本从本地目录加载权重和 Tokenizer。
+从仓库根目录执行。把下面两个路径改成黄区的实际路径。权重目录需要能用 Hugging Face 的 `from_pretrained` 加载。若手头只有 LoRA adapter，先用训练项目的流程导出合并权重。Tokenizer 用训练时的版本，和权重放在同一个目录时，两个变量可以填相同路径。
+
+示例使用物理卡 **4–7**。先用 `npu-smi info` 确认这四张卡已分配给本次实验并有足够 HBM。每个 910B4 卡只有 32 GiB，27B BF16 模型需要用 `TP=4` 分片。这个容器配置曾在蓝区跑通原生权重，黄区的设备分配和训练权重需实际核验。
 
 ```bash
-export MODEL=/path/to/exported-checkpoint
-export TOKENIZER=/path/to/training-tokenizer
-export DEVICE=npu:0
+MODEL=/path/to/exported-checkpoint
+TOKENIZER=/path/to/training-tokenizer
+IMAGE=quay.io/ascend/vllm-ascend:v0.30.0-openeuler
+NAME=mammoth-decisions-tp4
+OUT="$PWD/decisions-output"
 
-python -m unittest discover -s tests -v
+mkdir -p "$OUT"
+npu-smi info
+docker image inspect "$IMAGE" >/dev/null
 ```
 
-`batch_decisions.py` 的入口使用单设备。运行前确认目标卡可用 HBM 足够容纳约 54 GB BF16 权重和 Forward 开销。只有 32 GiB 单卡时，应记录资源限制。蓝区的原生权重四卡 TP 验证使用独立探针，当前 CLI 不接受 `torchrun` TP 参数。
-
-## 2. 先跑 5 道 Choice 冒烟题
+然后创建容器。Docker 显式映射八卡，Ascend 只向本次进程暴露卡 4–7，它们在容器内编号为 `0–3`。权重、Tokenizer 和代码以只读方式挂载，结果写到宿主机的 `decisions-output/`。
 
 ```bash
-python batch_decisions.py \
-  --model "$MODEL" --tokenizer "$TOKENIZER" --device "$DEVICE" \
-  --input test_cases.jsonl --output smoke.jsonl \
-  --mask-mode off causal block_bidi --debug --diagnose-leakage
+docker run -dit --name "$NAME" --privileged --shm-size 8g \
+  --device /dev/davinci0 --device /dev/davinci1 \
+  --device /dev/davinci2 --device /dev/davinci3 \
+  --device /dev/davinci4 --device /dev/davinci5 \
+  --device /dev/davinci6 --device /dev/davinci7 \
+  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
+  -e ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+  -e HCCL_DETERMINISTIC=true -e OMP_NUM_THREADS=2 \
+  -e HF_HUB_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/dcmi:/usr/local/dcmi:ro \
+  -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+  -v "$PWD:/work:ro" -v "$MODEL:/weights:ro" \
+  -v "$TOKENIZER:/tokenizer:ro" -v "$OUT:/results" \
+  -w /work --entrypoint /bin/bash "$IMAGE"
+
+docker exec -it "$NAME" /bin/bash
 ```
 
-正常应写出 **15 条主结果**，每题每模式一条。先检查 stderr 中每种模式的 `errors` 为 0，再查看 `smoke.jsonl`，确认以下信息：
+## 2. 在容器里检查依赖并跑 5 道题
 
-- `prompt` 与 `input_ids` 在三个模式间一致，`block_boundary` 落在问题区开头，`readout_position` 指向 Prompt 最后一个 token。
-- 三种模式的 `candidate_token_ids` 一致，模型只读 Prompt，标准答案从 `expected` 单独用于评估。候选概率之和约为 1，单选项 Confidence 为 1。
-- `off` 与显式 `causal` 的候选 Logits 和概率应接近。蓝区排查发现默认 BF16 运行有重复波动，精度复测同时启用了 `HCCL_DETERMINISTIC=true`，并在初始化 NPU 和进程组前调用 `torch.use_deterministic_algorithms(True)`。如有差异，先用同一模式重复运行，记录基线波动。
-- 模板、Marker 或候选标签校验失败时，查看对应行的 `error`。每个候选标签在实际答题位置应只追加一个 token，并保留完整的 Prompt token 前缀。诊断阶段的错误记录在 `diagnostic_error`。
-
-三种模式使用相同的 eager Attention 和无 KV cache 的文本 Forward。`off` 使用模型原生因果规则，`causal` 传入显式 4D 因果 Mask，`block_bidi` 允许背景和问题各自双向可见，并允许问题读取背景。背景看不到问题。4D Mask 进入 Full Attention，GDN 继续使用原生因果递推。
-
-Checkpoint 的单卡 Attention 检查也可单独运行：
+需要 Python、PyTorch、torch-npu、CANN、**Transformers 5.14.1** 和 Accelerate。先检查版本和可见卡数。
 
 ```bash
-DECISIONS_TEST_MODEL="$MODEL" DECISIONS_TEST_TOKENIZER="$TOKENIZER" \
-DECISIONS_TEST_DEVICE="$DEVICE" \
-  python -m unittest discover -s tests -p test_real_model.py -v
+python -c 'import torch, torch_npu, transformers; print("torch", torch.__version__, "torch-npu", torch_npu.__version__, "transformers", transformers.__version__, "NPUs", torch.npu.device_count()); assert transformers.__version__ == "5.14.1"; assert torch.npu.device_count() == 4'
+python -c 'import accelerate; print(accelerate.__version__)'
 ```
 
-## 3. 用独立验证集评估训练权重
-
-按 `test_cases.jsonl` 的格式准备 `heldout.jsonl`。每行给出 `state`、按题 ID 分组的 `questions`，以及题 ID 到真实候选名称的 `expected` 映射。先对照实际训练数据核对 Prompt 的题型措辞、模板、Marker 和候选标签。通过 `--chat-template` 传入训练模板文件（如需要），通过 `--system` 传入全局 system instruction（如训练使用）。默认使用最后一个 `Question:` 作为边界。若训练配置不同，可用 `BLOCK_BIDI_MARKER` 和 `BLOCK_BIDI_MARKER_OCCURRENCE` 覆盖。
+蓝区实测镜像缺少 Accelerate。如果第二条报缺包，用黄区允许的软件源安装，或者把批准使用的 wheel 放到宿主机 `decisions-output/` 后离线安装。在同一个 shell 里设置 `PYTHONPATH`，后面的四个进程才都能找到它。
 
 ```bash
-python batch_decisions.py \
-  --model "$MODEL" --tokenizer "$TOKENIZER" --device "$DEVICE" \
-  --input heldout.jsonl --output checkpoint-reference.jsonl \
+python -m pip install --no-deps --target /results/vendor accelerate==1.16.0
+# 离线时用上一步的替代命令
+# python -m pip install --no-index --no-deps --target /results/vendor /results/accelerate-1.16.0-py3-none-any.whl
+export PYTHONPATH="/results/vendor${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+开始验证。四个进程合起来跑一份模型，每张卡负责一部分；只有 rank 0 写结果。确定性设置用于减少重复运行的数值波动。
+
+```bash
+set -o pipefail
+python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.py \
+  --tp --device npu --dtype bfloat16 --deterministic \
+  --model /weights --tokenizer /tokenizer \
+  --input test_cases.jsonl --output /results/smoke.jsonl \
+  --mask-mode off causal block_bidi --debug --diagnose-leakage \
+  2>&1 | tee /results/smoke.log
+```
+
+跑通会生成 **15 行**，也就是 5 道题 × 3 种 Mask。日志尾部按模式输出 `labeled`、`correct`、`errors` 和 `accuracy`。先查退出码及每种模式的 `errors=0`。如果找不到 Marker、模板结尾不符，或答案标签在实际答题位置拆成多个 token，查看对应行的 `error`。若启动时报设备占用，还要核对现有容器的设备映射；`npu-smi` 没列出计算进程时，驱动仍可能报跨容器占用。
+
+## 3. 看概率和 Confidence
+
+```bash
+wc -l /results/smoke.jsonl
+python - <<'PY'
+import json
+with open("/results/smoke.jsonl", encoding="utf-8") as rows:
+    for line in rows:
+        row = json.loads(line)
+        print(row["question_id"], row["mask_mode"], row.get("choice"),
+              row.get("probabilities"), row.get("confidence"), row.get("error"))
+PY
+```
+
+例如模型在两个选项里给“退款” 0.8、“咨询” 0.2，它会选“退款”。两选一的随机基线是 0.5，所以 Confidence 是 `(0.8 - 0.5) / (1 - 0.5) = 0.6`。候选概率应加起来约等于 1。只有一个候选时，Confidence 约定为 1。
+
+脚本在最后一个 Prompt token 上读 A、B、C 等候选的 Logits，再用 FP32 算候选内的概率。正常推理只给背景、问题和选项。标准答案 `expected` 用于判分，也用于可选的追加答案诊断。
+
+| 模式 | 模型能看见什么 |
+| --- | --- |
+| `off` | Transformers 原生因果规则，每个 token 只看自己和前面。 |
+| `causal` | 用显式 4D Mask 写出同样的规则，作为对照。 |
+| `block_bidi` | 背景和问题各自双向可见。问题可以看背景，背景看不到问题。 |
+
+三个模式的 Prompt、输入 IDs、读出位置和候选 IDs 应相同。对于同一道题，`off` 和 `causal` 的候选 Logits 应接近。规则更改发生在 Full Attention，GDN 继续使用原生因果递推。
+
+## 4. 换成黄区独立验证集
+
+把 `heldout.jsonl` 放到宿主机 `decisions-output/`。照着 `test_cases.jsonl` 写，每行包含 `state`、`questions` 和 `expected`。先用训练样本核对题目措辞、模板、边界 Marker 和答案标签。脚本默认取最后一个 `Question:` 划分背景与问题。需要时传入 `--chat-template`、`--system`，或设置 `BLOCK_BIDI_MARKER` 和 `BLOCK_BIDI_MARKER_OCCURRENCE`。
+
+在容器内用同一权重跑两种 Mask。
+
+```bash
+set -o pipefail
+python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.py \
+  --tp --device npu --dtype bfloat16 --deterministic \
+  --model /weights --tokenizer /tokenizer \
+  --input /results/heldout.jsonl --output /results/checkpoint-reference.jsonl \
   --mask-mode causal block_bidi --debug --diagnose-leakage \
-  2>checkpoint-summary.log
+  2>&1 | tee /results/checkpoint-summary.log
 ```
 
-- 用 stderr 的汇总核对两种模式的 `labeled`、`errors` 和 `accuracy`。准确率分母为正常读出成功且有标准答案的题数。再按输入行与题 ID 配对，比较 `correct`、`probabilities`、`confidence`，并记录代表性错题。先确认两种模式使用了同一组有效样本。
-- 对有标准答案且至少有两个候选的题，检查 `leakage_diagnostics` 中追加正确答案和追加错误答案的概率变化。读出位置保持固定。Causal 的变化应落在数值基线附近。Block-Bidi 对未来标签的敏感程度结合正常输入准确率及真实训练配置一起解释。
-- 交付 `checkpoint-reference.jsonl`、`checkpoint-summary.log`、样本统计和运行配置。Debug 文件包含完整 Prompt，请放在黄区允许存放这些样本的位置。
+- 确认两个模式比较的是同一组有效题。按输入行和题 ID 配对，报告准确率、候选概率、Confidence 和典型错例。5 道手写题只检查链路，训练效果看独立集。
+- `--diagnose-leakage` 会在同一个 Prompt 后分别追加正确和错误候选，并保持读出位置固定。对比 `leakage_diagnostics` 里的概率变化。追加答案的结果不计入准确率。
+- 保存结果和日志，记录 checkpoint、Tokenizer、模板、Marker、输入集和环境版本。Debug 输出包含完整 Prompt，按黄区数据要求存放。Noul 和 Score 需先用训练数据核对格式，再用 `--allow-unverified-types` 试验。
 
-手写 5 题用于验证链路，评估训练模型质量以独立验证集为准。Noul 和 Score 的训练格式需先用实际数据核对。已确认与回迁格式一致时，可用 `--allow-unverified-types` 实验。
+验证结束后退出容器 shell，在宿主机运行 `docker stop "$NAME"`。结果仍保存在宿主机的 `decisions-output/`。
+
+## 蓝区实测结果（2026-12-02）
+
+用上述镜像、物理卡 4–7、原生 Qwen3.6-27B BF16 权重和 Accelerate 1.16.0 的离线 wheel，运行了本页的两个四卡命令。冒烟命令输出 15 行，三个模式各为 5/5，错误数均为 0。每题候选概率之和约为 1，Confidence 与公式一致，`off` 和 `causal` 的候选 Logits 一致。换输入文件的命令另外用一条手写题跑通两个模式。
+
+黄区训练 checkpoint 的准确率、答案泄漏影响和训练模板一致性仍需用实际训练产物和独立验证集确认。
