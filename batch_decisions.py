@@ -105,7 +105,7 @@ def prepare(request, qid, allow_unverified_types=False):
             request.get("expected", {}).get(qid))
 
 
-def render(tokenizer, content, labels, system=None, chat_template=None):
+def render(tokenizer, content, labels, system=None, chat_template=None, *, ministral=False):
     if any(token in content or token in (system or "") for token in tokenizer.all_special_tokens):
         raise ValueError("prompt content contains tokenizer control tokens")
     messages = [{"role": "system", "content": system}] if system else []
@@ -114,10 +114,16 @@ def render(tokenizer, content, labels, system=None, chat_template=None):
         messages, chat_template=chat_template, tokenize=False,
         enable_thinking=False, add_generation_prompt=True,
     )
-    if not prompt.endswith(NON_THINKING_SUFFIX):
-        raise ValueError("chat template did not produce the Qwen non-thinking answer prefix")
     encoded = tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
     ids = encoded.input_ids
+    forbidden = set(tokenizer.all_special_ids)
+    if ministral:
+        added = tokenizer.get_added_vocab()
+        if not prompt.endswith("[/INST]") or ids[-1:] != [added.get("[/INST]")]:
+            raise ValueError("Ministral requires a chat template ending with the [/INST] token")
+        forbidden.update(added.values())
+    elif not prompt.endswith(NON_THINKING_SUFFIX):
+        raise ValueError("chat template did not produce the Qwen non-thinking answer prefix")
     if tokenizer.apply_chat_template(
         messages, chat_template=chat_template, tokenize=True, return_dict=False,
         enable_thinking=False, add_generation_prompt=True,
@@ -129,7 +135,7 @@ def render(tokenizer, content, labels, system=None, chat_template=None):
         if len(extended) != len(ids) + 1 or extended[:-1] != ids:
             raise ValueError(f"label {label!r} does not append exactly one token at the answer position")
         token_id = extended[-1]
-        if token_id in tokenizer.all_special_ids or tokenizer.decode(
+        if token_id in forbidden or tokenizer.decode(
             [token_id], clean_up_tokenization_spaces=False,
         ) != label:
             raise ValueError(f"label {label!r} did not encode as an independent answer token")
@@ -180,6 +186,7 @@ def evaluate(model, tokenizer, request, qid, mode, args, row):
             raise ValueError(f"expected answer {gold!r} is not a candidate")
     prompt, ids, offsets, candidates = render(
         tokenizer, content, labels, system or args.system, args.template_text,
+        ministral=model.config.model_type == "ministral3",
     )
     position = len(ids) - 1
     row["input_tokens"] = len(ids)
@@ -243,7 +250,10 @@ def load_model(args, *, tensor_parallel=False):
         import torch_npu  # Registers the NPU device.
     device = torch.device(args.device)
     config = transformers.AutoConfig.from_pretrained(args.model, local_files_only=True)
+    if config.model_type == "mistral3" and config.get_text_config().model_type == "ministral3":
+        config = config.get_text_config()
     architectures = {
+        "ministral3": transformers.Ministral3ForCausalLM,
         "qwen3_5": transformers.Qwen3_5ForConditionalGeneration,
         "qwen3_5_text": transformers.Qwen3_5ForCausalLM,
     }
@@ -251,6 +261,14 @@ def load_model(args, *, tensor_parallel=False):
         raise ValueError(f"unsupported model type {config.model_type!r}")
     dtype = getattr(torch, args.dtype) if args.dtype != "auto" else config.get_text_config().dtype
     placement = {"tp_plan": "auto"} if tensor_parallel else {"device_map": {"": str(device)}}
+    tokenizer_kwargs = {}
+    if config.model_type == "ministral3":
+        # Official shards and newer HF exports use different language tower prefixes.
+        placement["key_mapping"] = {
+            r"^language_model\.": "",
+            r"^model\.language_model\.": "model.",
+        }
+        tokenizer_kwargs["fix_mistral_regex"] = True
     model, loading = architectures[config.model_type].from_pretrained(
         args.model, config=config, local_files_only=True, dtype=dtype or "auto",
         attn_implementation="eager", output_loading_info=True, **placement,
@@ -263,7 +281,7 @@ def load_model(args, *, tensor_parallel=False):
     if tensor_parallel and (model._tp_size != torch.distributed.get_world_size() or not model._tp_plan):
         raise RuntimeError("the model did not load with the requested tensor-parallel plan")
     tokenizer = transformers.AutoTokenizer.from_pretrained(
-        args.tokenizer or args.model, local_files_only=True,
+        args.tokenizer or args.model, local_files_only=True, **tokenizer_kwargs,
     )
     if not tokenizer.is_fast:
         raise ValueError("a fast tokenizer is required to map the marker to token offsets")

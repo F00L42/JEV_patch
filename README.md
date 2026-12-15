@@ -1,4 +1,36 @@
-# 黄区快速验证训练后的 Qwen3.6-27B
+# 离线验证块内双向注意力对 Decisions 的影响
+
+## Ministral 3 3B Instruct 2512 纯文本验证
+
+在已安装 PyTorch、Accelerate 和 Transformers 5.14.1 的环境中，从仓库根目录运行。支持 Hugging Face `ministral3` 纯文本权重，也可以从含 `ministral3` 文本配置的 `mistral3` 目录加载语言模型。只实例化 `Ministral3ForCausalLM`，无需视觉编码器。使用完整或已合并的权重、训练时的 fast tokenizer 和聊天模板。若导出目录缺少 tokenizer，请单独指定。仅支持无滑窗的全注意力配置。
+
+沿用 [Discussion #5 对应提交](https://github.com/F00L42/vllm-ascend/commit/6f19fffb116aaa6021ad275f608b7c9b221d6c92) 的首 token 读法。每题检查模板最后一个 token 是 `[/INST]`，且追加每个答案只增加一个独立 token。保留本仓库的 V2 Choice 格式和 A–Z 范围。默认按字符偏移在 `question:` 前分块。若训练明确使用 marker，官方 tokenizer 可用 `BLOCK_BIDI_MARKER='["question:\n"]'` 配合 `BLOCK_BIDI_BOUNDARY=marker`，单独编码冒号可能和题面分词不一致。
+
+```bash
+set -e
+export HF_HUB_OFFLINE=1 BLOCK_BIDI_BOUNDARY=offset
+TOKENIZER=/models/Ministral-3-3B-Instruct-2512-BF16
+BASE=/models/Ministral-3-3B-Instruct-2512-BF16
+TRAINED=/models/ministral-block-bidi-text
+INPUT=test_cases.jsonl  # 正式评测换成带标签的独立测试集
+DEVICE=cpu              # 昇腾环境安装 torch_npu 后可设为 npu:0
+OUT="ministral-results-$(date +%Y%m%d-%H%M%S)"
+mkdir "$OUT"
+DECISIONS_MINISTRAL_TOKENIZER="$TOKENIZER" python -m unittest discover -s tests -v
+for run in base trained; do
+  model="$BASE"
+  if [ "$run" = trained ]; then model="$TRAINED"; fi
+  python batch_decisions.py --model "$model" --tokenizer "$TOKENIZER" \
+    --input "$INPUT" --output "$OUT/$run.jsonl" --device "$DEVICE" \
+    --dtype bfloat16 --deterministic --mask-mode off causal block_bidi \
+    2>"$OUT/$run.log" || { cat "$OUT/$run.log"; exit 1; }
+  tail -n 1 "$OUT/$run.log"
+done
+```
+
+先确认各组 `errors=0`、`labeled` 与题数一致，并检查同一权重的 `off` 和 `causal` 是否一致。小样本可加 `--debug` 核对输入、边界、候选 ID 和 logits。固定权重比较 `block_bidi` 和 `causal` 可观察推理掩码的影响。固定掩码比较增训前后可观察训练带来的变化。要单独归因于块内双向增训，还需要同数据、同训练预算的 causal 增训对照组。仓库的 5 道手写题仅用于流程检查。
+
+## 黄区快速验证训练后的 Qwen3.6-27B
 
 你提供训练权重和几道题。Transformers 把同一份模型拆到四张 910B4 卡上，每道题用三种 Attention 规则各跑一次。最后得到一个 JSONL，里面有模型选了什么、每个选项的概率，以及模型比随机猜测有多确定。
 

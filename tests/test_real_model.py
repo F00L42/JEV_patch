@@ -1,8 +1,12 @@
 """V1 on the actual Transformers architecture, optionally with an installed checkpoint."""
 
 import os
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 import transformers
@@ -12,6 +16,35 @@ from block_bidi_infer_patch import attention_mask, validate_model
 
 
 class RealModelTest(unittest.TestCase):
+    @patch("transformers.AutoTokenizer.from_pretrained")
+    def test_ministral_text_weights(self, tokenizer):
+        from safetensors.torch import save_file
+
+        config = transformers.Ministral3Config(
+            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=16, tie_word_embeddings=True,
+        )
+        original = transformers.Ministral3ForCausalLM(config)
+        for prefix in ("", "language_model.model.", "model.language_model."):
+            with self.subTest(prefix=prefix), TemporaryDirectory() as folder:
+                if prefix:
+                    transformers.Mistral3Config(text_config=config).save_pretrained(folder)
+                    weights = {prefix + key: value for key, value in original.model.state_dict().items()}
+                    save_file(weights, str(Path(folder) / "model.safetensors"))
+                else:
+                    original.save_pretrained(folder)
+                loaded, _ = load_model(SimpleNamespace(model=folder, device="cpu", dtype="float32", tokenizer=None))
+                self.assertIsInstance(loaded, transformers.Ministral3ForCausalLM)
+                torch.testing.assert_close(loaded.state_dict(), original.state_dict(), atol=0, rtol=0)
+
+    def test_ministral_mask_dispatch(self):
+        torch.manual_seed(21)
+        config = transformers.Ministral3Config(
+            vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=16, attn_implementation="eager",
+        )
+        self.check_dispatch(transformers.Ministral3ForCausalLM(config).eval())
+
     def test_native_mask_dispatch(self):
         torch.manual_seed(21)
         checkpoint = os.getenv("DECISIONS_TEST_MODEL")
@@ -29,11 +62,18 @@ class RealModelTest(unittest.TestCase):
                 attn_implementation="eager",
             )
             model = transformers.Qwen3_5ForCausalLM(config).eval()
+        self.check_dispatch(model)
+
+    def check_dispatch(self, model):
         validate_model(model)
         text = model.model.language_model if model.config.model_type == "qwen3_5" else model.model
-        layers = list(zip(text.config.layer_types, text.layers))
-        full = next(layer.self_attn for kind, layer in layers if kind == "full_attention")
-        gdn = next(layer.linear_attn for kind, layer in layers if kind == "linear_attention")
+        gdn = None
+        if text.config.model_type == "ministral3":
+            full = text.layers[0].self_attn
+        else:
+            layers = list(zip(text.config.layer_types, text.layers))
+            full = next(layer.self_attn for kind, layer in layers if kind == "full_attention")
+            gdn = next(layer.linear_attn for kind, layer in layers if kind == "linear_attention")
         observed = {}
 
         def full_hook(module, args, kwargs, result):
@@ -44,8 +84,10 @@ class RealModelTest(unittest.TestCase):
             observed["gdn_mask"] = kwargs["attention_mask"]
             observed["gdn_output"] = result
 
-        with full.register_forward_hook(full_hook, with_kwargs=True), \
-                gdn.register_forward_hook(gdn_hook, with_kwargs=True), torch.inference_mode():
+        with ExitStack() as hooks, torch.inference_mode():
+            hooks.enter_context(full.register_forward_hook(full_hook, with_kwargs=True))
+            if gdn is not None:
+                hooks.enter_context(gdn.register_forward_hook(gdn_hook, with_kwargs=True))
             weight = model.get_input_embeddings().weight
             ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=weight.device)
             altered = ids.clone()
@@ -57,7 +99,8 @@ class RealModelTest(unittest.TestCase):
                             output_hidden_states=True)
                 if mask is not None:
                     self.assertIs(observed["full_mask"], mask)
-                self.assertIsNone(observed["gdn_mask"])
+                if gdn is not None:
+                    self.assertIsNone(observed["gdn_mask"])
                 return out
 
             native = run(ids, "off")
@@ -66,14 +109,14 @@ class RealModelTest(unittest.TestCase):
             tolerance = 1e-5 if weight.dtype == torch.float32 else 2e-2
             torch.testing.assert_close(native.logits, causal.logits, atol=tolerance, rtol=tolerance)
             bidi = run(ids, "block_bidi")
-            gdn_before = observed["gdn_output"]
+            gdn_before = observed.get("gdn_output")
             probs = observed["full_probs"]
             self.assertTrue((probs[0, :, 0, 1] > 0).all())
             self.assertTrue((probs[0, :, 3, 4] > 0).all())
             self.assertTrue((probs[0, :, 3, 0] > 0).all())
             self.assertTrue((probs[0, :, 0, 3:] == 0).all())
             changed = run(altered, "block_bidi")
-            if layers[0][0] == "linear_attention":
+            if gdn is not None and layers[0][0] == "linear_attention":
                 torch.testing.assert_close(gdn_before[:, :4], observed["gdn_output"][:, :4],
                                            atol=tolerance, rtol=tolerance)
             torch.testing.assert_close(bidi.hidden_states[-1][:, :3], changed.hidden_states[-1][:, :3],

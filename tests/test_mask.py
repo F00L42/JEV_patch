@@ -14,19 +14,27 @@ from mask_boundary import split_index
 
 
 class MaskTest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("DECISIONS_MINISTRAL_TOKENIZER"), "set DECISIONS_MINISTRAL_TOKENIZER")
+    def test_ministral_training_prefix(self):
+        self.check_prefix(os.environ["DECISIONS_MINISTRAL_TOKENIZER"], ministral=True)
+
     @unittest.skipUnless(os.getenv("DECISIONS_TEST_TOKENIZER"), "set DECISIONS_TEST_TOKENIZER")
+    def test_training_prefix(self):
+        self.check_prefix(os.environ["DECISIONS_TEST_TOKENIZER"], ministral=False)
+
     @patch.dict(os.environ, BLOCK_BIDI_BOUNDARY="offset", BLOCK_BIDI_MARKER="question:",
                 BLOCK_BIDI_MARKER_OCCURRENCE="last")
-    def test_training_prefix(self):
+    def check_prefix(self, path, ministral):
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(os.environ["DECISIONS_TEST_TOKENIZER"], local_files_only=True)
+        kwargs = {"fix_mistral_regex": True} if ministral else {}
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, **kwargs)
         root = Path(__file__).resolve().parents[1]
         for path in (root / "reference/sample.json", root / "test_cases.jsonl"):
             for _, qid, request in requests(path.read_text(encoding="utf-8").splitlines()):
                 with self.subTest(path=path.name, qid=qid):
                     content, system, _, _, labels, gold = prepare(request, qid)
-                    prompt, ids, offsets, candidates = render(tokenizer, content, labels, system)
+                    prompt, ids, offsets, candidates = render(tokenizer, content, labels, system, ministral=ministral)
                     full = tokenizer.apply_chat_template(
                         request["messages"], enable_thinking=False, add_generation_prompt=False,
                         tokenize=True, return_dict=False,
@@ -35,7 +43,9 @@ class MaskTest(unittest.TestCase):
                     self.assertEqual(full[len(ids)], candidates[labels.index(gold)])
                     index = split_index(prompt, content, offsets, ids, tokenizer)
                     self.assertTrue(tokenizer.decode(ids[index:]).startswith("question:"))
-                    with patch.dict(os.environ, BLOCK_BIDI_BOUNDARY="marker"):
+                    # Ministral merges the colon with the following newline.
+                    marker = json.dumps(["question:\n"]) if ministral else "question:"
+                    with patch.dict(os.environ, BLOCK_BIDI_BOUNDARY="marker", BLOCK_BIDI_MARKER=marker):
                         self.assertEqual(split_index(prompt, content, offsets, ids, tokenizer), index)
 
     @patch.dict(os.environ, BLOCK_BIDI_BOUNDARY="offset")

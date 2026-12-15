@@ -1,4 +1,4 @@
-"""Native Transformers 5.14.1 mask dispatch for unpadded Qwen3.5/3.6 text input."""
+"""Native Transformers 5.14.1 mask dispatch for unpadded Qwen and Ministral text."""
 
 import torch
 
@@ -14,6 +14,10 @@ def validate_model(model):
     if transformers.__version__ != "5.14.1":
         raise RuntimeError(f"expected Transformers 5.14.1, got {transformers.__version__}")
     config = model.config.get_text_config()
+    if config.model_type == "ministral3":
+        if config._attn_implementation != "eager" or config.sliding_window is not None:
+            raise ValueError("expected Ministral 3 with eager full attention and no sliding window")
+        return
     if (config.model_type != "qwen3_5_text"
             or config._attn_implementation != "eager"
             or set(config.layer_types) != {"full_attention", "linear_attention"}):
