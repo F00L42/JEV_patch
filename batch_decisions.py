@@ -1,4 +1,4 @@
-"""Run text-only Decisions and optional fixed-position answer diagnostics."""
+"""Run text-only Decisions from API requests or single-turn SFT messages."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ from time import perf_counter
 import torch
 
 from block_bidi_infer_patch import MODES, attention_mask, validate_model
-from mask_boundary import split_index
+from mask_boundary import QUESTION_SEP, split_index
 
 
 NON_THINKING_SUFFIX = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -31,10 +31,13 @@ def question_prompt(spec, allow_unverified_types=False):
         keys = list(criteria)
         labels = list(string.ascii_uppercase[:len(keys)])
         option_lines = [
-            f"{label}: {key} - {criteria[key]}" if criteria[key] else f"{label}: {key}"
+            f"    {label}: {key}: {criteria[key]}" if criteria[key] else f"    {label}: {key}"
             for key, label in zip(keys, labels)
         ]
-        instruction = "Answer with the letter of one option only."
+        lines = ["question:", "  type: choice", "  instructions:"]
+        lines.extend(f"    {line}" for line in instructions.splitlines())
+        lines.extend(["    Answer with the letter of one option only.", "  criteria:", *option_lines])
+        return "\n".join(lines), keys, labels
     elif kind == "noul":
         if criteria is None:
             criteria = {}
@@ -57,9 +60,52 @@ def question_prompt(spec, allow_unverified_types=False):
     return "\n".join([f"Question: {instructions}", *option_lines, instruction]), keys, labels
 
 
-def render(tokenizer, state, question, labels, system=None, chat_template=None):
-    state = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-    content = f"{state}\n\n{question}"
+def prepare(request, qid, allow_unverified_types=False):
+    """Separate scoring data from the user text before applying the chat template."""
+    if "messages" in request:
+        messages = request["messages"]
+        if not isinstance(messages, list) or not all(
+            isinstance(m, dict) and isinstance(m.get("content"), str) for m in messages
+        ):
+            raise ValueError("messages must contain text messages")
+        roles = [m.get("role") for m in messages]
+        system = None
+        if roles[:1] == ["system"]:
+            system = messages[0]["content"]
+            messages, roles = messages[1:], roles[1:]
+        if roles not in (["user"], ["user", "assistant"]):
+            raise ValueError("expected a single user and optional assistant answer")
+        content = messages[0]["content"]
+        gold = messages[1]["content"] if len(messages) == 2 else None
+        if not content.startswith("state:\n") or content.count(QUESTION_SEP) != 1:
+            raise ValueError("expected state and one V2 question separator")
+        question = content.split(QUESTION_SEP)[1]
+        header, sep, options = question.partition("\n  criteria:\n")
+        if not header.startswith("choice\n  instructions:\n") or not sep:
+            raise ValueError("messages require a V2 choice with instructions and criteria")
+        lines = options.splitlines()
+        labels = list(string.ascii_uppercase[:len(lines)])
+        if not labels or len(labels) != len(lines) or any(
+            not line.startswith(f"    {label}: ") or not line.partition(": ")[2].strip()
+            for label, line in zip(labels, lines)
+        ):
+            raise ValueError("expected consecutive non-empty criteria A: through Z:")
+        return content, system, "choice", labels, labels, gold
+
+    spec = request["questions"][qid]
+    if not isinstance(spec, dict):
+        raise ValueError("question must be an object")
+    question, keys, labels = question_prompt(spec, allow_unverified_types)
+    state = request["state"]
+    if not isinstance(state, str):
+        state = json.dumps(state, ensure_ascii=False)
+    if spec["type"] == "choice":
+        state = "state:\n" + state
+    return (f"{state}\n\n{question}", request.get("instructions"), spec["type"], keys, labels,
+            request.get("expected", {}).get(qid))
+
+
+def render(tokenizer, content, labels, system=None, chat_template=None):
     if any(token in content or token in (system or "") for token in tokenizer.all_special_tokens):
         raise ValueError("prompt content contains tokenizer control tokens")
     messages = [{"role": "system", "content": system}] if system else []
@@ -126,47 +172,34 @@ def forward(model, ids, candidates, position, mode, boundary):
     return logits[candidates].float().cpu()
 
 
-def evaluate(model, tokenizer, request, spec, gold, mode, args, row):
-    question, keys, labels = question_prompt(spec, args.allow_unverified_types)
+def evaluate(model, tokenizer, request, qid, mode, args, row):
+    content, system, kind, keys, labels, gold = prepare(request, qid, args.allow_unverified_types)
     if gold is not None:
         gold = str(gold)
         if gold not in keys:
             raise ValueError(f"expected answer {gold!r} is not a candidate")
     prompt, ids, offsets, candidates = render(
-        tokenizer, request["state"], question, labels,
-        request.get("instructions") or args.system, args.template_text,
+        tokenizer, content, labels, system or args.system, args.template_text,
     )
     position = len(ids) - 1
     row["input_tokens"] = len(ids)
     if args.debug:
         row.update(prompt=prompt, input_ids=ids, readout_position=position,
                    candidate_labels=dict(zip(keys, labels)), candidate_token_ids=dict(zip(keys, candidates)))
-    boundary = split_index(prompt, offsets) if mode == "block_bidi" or args.debug else None
+    boundary = None
+    if mode == "block_bidi" or args.debug:
+        boundary = split_index(prompt, content, offsets, ids, tokenizer,
+                               default="offset" if kind == "choice" else "marker")
     if args.debug:
         row["block_boundary"] = boundary
     started = perf_counter()
     logits = forward(model, ids, candidates, position, mode, boundary)
     row["inference_ms"] = (perf_counter() - started) * 1000
-    kind = spec["type"]
     row.update(type=kind, **readout(kind, keys, logits))
     if args.debug:
         row["candidate_logits"] = dict(zip(keys, logits.tolist()))
     if gold is not None:
         row.update(expected=gold, correct=row["top_candidate"] == gold)
-    if args.diagnose_leakage and gold is not None and len(keys) > 1:
-        wrong = next(key for key in keys if key != gold)
-        row["leakage_diagnostics"] = {}
-        for name, key in (("append_correct", gold), ("append_wrong", wrong)):
-            token = candidates[keys.index(key)]
-            diagnostic_logits = forward(model, ids + [token], candidates, position, mode, boundary)
-            diag = readout(kind, keys, diagnostic_logits)
-            delta = {option: p - row["probabilities"][option] for option, p in diag["probabilities"].items()}
-            row["leakage_diagnostics"][name] = {
-                "appended_candidate": key, "appended_token_id": token, "input_tokens": len(ids) + 1,
-                "readout_position": position, "candidate_logits": dict(zip(keys, diagnostic_logits.tolist())),
-                "probabilities": diag["probabilities"], "probability_delta": delta,
-                "max_abs_probability_delta": max(map(abs, delta.values())),
-            }
 
 
 def requests(source):
@@ -175,7 +208,18 @@ def requests(source):
             continue
         try:
             request = json.loads(line)
-            if not isinstance(request, dict) or "state" not in request:
+            if not isinstance(request, dict):
+                raise ValueError("expected a JSON object")
+            if request.get("images") or request.get("videos"):
+                raise ValueError("only text input is supported")
+            if (request.get("chat_template_kwargs") or {}).get("enable_thinking"):
+                raise ValueError("thinking must be disabled")
+            if "messages" in request:
+                if "questions" in request or "state" in request:
+                    raise ValueError("expected text-only SFT or Decisions, not mixed input")
+                yield line_number, str(request.get("id", line_number)), request
+                continue
+            if "state" not in request:
                 raise ValueError("request requires state")
             if not isinstance(request.get("questions"), dict) or not request["questions"]:
                 raise ValueError("request requires a non-empty questions object")
@@ -183,10 +227,6 @@ def requests(source):
                 raise ValueError("expected must map question IDs to gold candidates")
             if request.get("instructions") is not None and not isinstance(request["instructions"], str):
                 raise ValueError("request instructions must be a string")
-            if request.get("images") or request.get("videos"):
-                raise ValueError("only text input is supported")
-            if (request.get("chat_template_kwargs") or {}).get("enable_thinking"):
-                raise ValueError("thinking must be disabled")
         except (ValueError, AttributeError) as exc:
             yield line_number, None, {"error": str(exc)}
             continue
@@ -243,16 +283,11 @@ def run_batch(args, rank):
                     try:
                         if qid is None:
                             raise ValueError(request["error"])
-                        question = request["questions"][qid]
-                        if not isinstance(question, dict):
-                            raise ValueError("question must be an object")
-                        evaluate(model, tokenizer, request, question,
-                                 request.get("expected", {}).get(qid), mode, args, row)
+                        evaluate(model, tokenizer, request, qid, mode, args, row)
                     except (ValueError, KeyError, TypeError, RuntimeError, IndexError) as exc:
                         if args.tp and isinstance(exc, RuntimeError):
                             raise
-                        field = "diagnostic_error" if "leakage_diagnostics" in row else "error"
-                        row[field] = f"{type(exc).__name__}: {exc}"
+                        row["error"] = f"{type(exc).__name__}: {exc}"
                         counts["errors"] += 1
                     if row["error"] is None and "correct" in row:
                         counts["labeled"] += 1
@@ -277,7 +312,6 @@ def main():
     parser.add_argument("--chat-template", type=Path)
     parser.add_argument("--system", help="system instruction, if used during training")
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--diagnose-leakage", action="store_true")
     parser.add_argument("--allow-unverified-types", action="store_true")
     parser.add_argument("--tp", action="store_true", help="use Transformers native TP with single-node torchrun on NPU")
     parser.add_argument("--deterministic", action="store_true", help="enable deterministic PyTorch and HCCL algorithms")

@@ -67,7 +67,9 @@ python -m pip install --no-deps --target /results/vendor accelerate==1.16.0
 export PYTHONPATH="/results/vendor${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-开始验证。四个进程合起来跑一份模型，每张卡负责一部分；只有 rank 0 写结果。确定性设置用于减少重复运行的数值波动。
+可先在容器里运行 `DECISIONS_TEST_TOKENIZER=/tokenizer python -m unittest discover -s tests -v`。测试用两层小模型检查 Attention，另用挂载的 Tokenizer 核对 6 条样本，确保推理输入恰好停在完整对话的答案前一个 token。若训练使用自定义模板，请另外对照训练导出的 `input_ids` 和首个监督位置。
+
+开始验证。四个进程合起来跑一份模型，每张卡负责一部分，只有 rank 0 写结果。确定性设置用于减少重复运行的数值波动。
 
 ```bash
 set -o pipefail
@@ -75,11 +77,11 @@ python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.
   --tp --device npu --dtype bfloat16 --deterministic \
   --model /weights --tokenizer /tokenizer \
   --input test_cases.jsonl --output /results/smoke.jsonl \
-  --mask-mode off causal block_bidi --debug --diagnose-leakage \
+  --mask-mode off causal block_bidi --debug \
   2>&1 | tee /results/smoke.log
 ```
 
-跑通会生成 **15 行**，也就是 5 道题 × 3 种 Mask。日志尾部按模式输出 `labeled`、`correct`、`errors` 和 `accuracy`。先查退出码及每种模式的 `errors=0`。如果找不到 Marker、模板结尾不符，或答案标签在实际答题位置拆成多个 token，查看对应行的 `error`。若启动时报设备占用，还要核对现有容器的设备映射；`npu-smi` 没列出计算进程时，驱动仍可能报跨容器占用。
+跑通会生成 **15 行**，也就是 5 道题 × 3 种 Mask。日志尾部按模式输出 `labeled`、`correct`、`errors` 和 `accuracy`。先查退出码及每种模式的 `errors=0`。如果找不到问题边界、模板结尾不符，或答案标签在实际答题位置拆成多个 token，查看对应行的 `error`。若启动时报设备占用，还要核对现有容器的设备映射；`npu-smi` 没列出计算进程时，驱动仍可能报跨容器占用。
 
 ## 3. 看概率和 Confidence
 
@@ -97,7 +99,7 @@ PY
 
 例如模型在两个选项里给“退款” 0.8、“咨询” 0.2，它会选“退款”。两选一的随机基线是 0.5，所以 Confidence 是 `(0.8 - 0.5) / (1 - 0.5) = 0.6`。候选概率应加起来约等于 1。只有一个候选时，Confidence 约定为 1。
 
-脚本在最后一个 Prompt token 上读 A、B、C 等候选的 Logits，再用 FP32 算候选内的概率。正常推理只给背景、问题和选项。标准答案 `expected` 用于判分，也用于可选的追加答案诊断。
+脚本在最后一个 Prompt token 上读 A、B、C 等候选的 Logits，再用 FP32 算候选内的概率。正常推理只给背景、问题和选项。答案只用来判分。每题每种模式只做一次完整 Forward，关闭思考和缓存，不调用 generate。
 
 | 模式 | 模型能看见什么 |
 | --- | --- |
@@ -109,9 +111,14 @@ PY
 
 ## 4. 换成黄区独立验证集
 
-把 `heldout.jsonl` 放到宿主机的 `$OUT`。照着 `test_cases.jsonl` 写，每行包含 `state`、`questions` 和 `expected`。先用训练样本核对题目措辞、模板、边界 Marker 和答案标签。脚本默认取最后一个 `Question:` 划分背景与问题。需要时传入 `--chat-template`、`--system`，或设置 `BLOCK_BIDI_MARKER` 和 `BLOCK_BIDI_MARKER_OCCURRENCE`。
+把 `heldout.jsonl` 放到宿主机的 `$OUT`。每行一条 JSON，格式见 [真实训练样本](reference/sample.json) 和 [5 道手写 ESCI 题](test_cases.jsonl)。后者覆盖完全符合、可替代、配套和无关四类。训练样本可以用来核对输入，评估准确率请另选未参与训练的数据。
 
-在容器内用同一权重跑两种 Mask。
+1. `messages` 可以有一条开头的 `system`，随后是一条 `user` 和可选的 `assistant`。脚本保留用户原文，只从 `criteria` 读取连续大写字母。样本用 A–D，脚本最多解析 A–Z，并在实际答题位置逐个检查单 token。题号取 `id`，缺省用行号。
+2. 以花盆样本为例，模型看到 `state:` 和商品信息，再看到 `question:`、说明和四个选项。输入停在非思考前缀 `<|im_start|>assistant\n<think>\n\n</think>\n\n` 末尾。`assistant` 的 `B` 只写入 `expected`。省略这条消息也能得到概率。推理时序列只有背景、问题两块，无需训练时的答案块。
+3. Choice 默认使用 `offset`，在用户原文里找唯一的 `\n\nquestion:\n  type: `，通过 [训练侧函数](reference/mask_boundary.py) 把 `q` 映射到 `block_boundary`（从 0 开始的首个问题 token）。请保留仓库的 `reference` 目录。训练插件默认 `marker`，黄区要核对实际启动参数。若训练按小写标记匹配，可在容器中执行 `export BLOCK_BIDI_BOUNDARY=marker BLOCK_BIDI_MARKER='question:' BLOCK_BIDI_MARKER_OCCURRENCE=last`。切回时执行 `export BLOCK_BIDI_BOUNDARY=offset`。边界错误会报错。
+4. 仍支持 Decisions 的 `state`、`questions` 和可选的 `expected`。Choice 按选项顺序生成 `A: 名称: 描述`，结果按名称返回。需要逐字对齐时优先用 `messages`。如有自定义模板或系统提示，核对训练导出的 token IDs，按需指定 `--chat-template` 或 `--system`。
+
+在容器内用同一权重跑两种 Mask。只检查花盆样本时，将输入路径换成 `reference/sample.json`，并给输出文件和日志换名，避免覆盖独立集结果。
 
 ```bash
 set -o pipefail
@@ -119,12 +126,11 @@ python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.
   --tp --device npu --dtype bfloat16 --deterministic \
   --model /weights --tokenizer /tokenizer \
   --input /results/heldout.jsonl --output /results/checkpoint-reference.jsonl \
-  --mask-mode causal block_bidi --debug --diagnose-leakage \
+  --mask-mode causal block_bidi --debug \
   2>&1 | tee /results/checkpoint-summary.log
 ```
 
 - 确认两个模式比较的是同一组有效题。按输入行和题 ID 配对，报告准确率、候选概率、Confidence 和典型错例。5 道手写题只检查链路，训练效果看独立集。
-- `--diagnose-leakage` 会在同一个 Prompt 后分别追加正确和错误候选，并保持读出位置固定。对比 `leakage_diagnostics` 里的概率变化。追加答案的结果不计入准确率。
 - 保存结果和日志，记录 checkpoint、Tokenizer、模板、Marker、输入集和环境版本。Debug 输出包含完整 Prompt，按黄区数据要求存放。Noul 和 Score 需先用训练数据核对格式，再用 `--allow-unverified-types` 试验。
 
 本轮验证结束并确认结果写全后，退出容器 shell，在宿主机停止并删除容器。权重和结果都保存在宿主机，结果目录为 `$OUT`。
@@ -133,8 +139,8 @@ python -m torch.distributed.run --standalone --nproc-per-node 4 batch_decisions.
 docker stop "$NAME" && docker rm "$NAME"
 ```
 
-## 蓝区实测结果（2026-12-02）
+## 本轮验证记录
 
-用上述镜像、物理卡 4–7、原生 Qwen3.6-27B BF16 权重和 Accelerate 1.16.0 的离线 wheel，运行了本页的两个四卡命令。当时在创建容器时选卡。冒烟命令输出 15 行，三个模式各为 5/5，错误数均为 0。每题候选概率之和约为 1，Confidence 与公式一致，`off` 和 `causal` 的候选 Logits 一致。换输入文件的命令另外用一条手写题跑通两个模式。
+本地 Transformers 5.14.1、Qwen3.6 Tokenizer 和两层测试模型跑完 21 行（5 道手写题、花盆样本及其无标签版本，各 3 种模式）。花盆样本的 `block_boundary=150`、`input_tokens=265`、`readout_position=264`，A–D 对应 token ID 32–35。保留或删除判分标签时，同一模式的输入和候选 Logits 完全一致。小模型仅验证流程。
 
-黄区训练 checkpoint 的准确率、答案泄漏影响和训练模板一致性仍需用实际训练产物和独立验证集确认。
+蓝区原生 Qwen3.6-27B 四卡复测为 `pending_remote`。黄区仍需核对实际 checkpoint 的训练模板、首个监督 token 和独立集准确率。
